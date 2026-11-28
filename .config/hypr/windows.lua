@@ -25,3 +25,15 @@ o.window({ class = "steam_app_default", title = "World of Warcraft" }, { idle_in
 --   * steam_app opacity 1 1 -- default/hypr/apps/steam.lua matches "steam.*"
 --   * steam_app no_blur / no_shadow -- blur and shadow are off globally
 --   * steam_app focus_on_activate -- misc.focus_on_activate is true globally
+
+-- While WoW is focused, don't let other windows take focus when they ask for
+-- it (e.g. a terminal's bell requesting attention). They're marked urgent
+-- instead. Everywhere else keep Omarchy's default (focus_on_activate = true).
+local function update_focus_on_activate()
+  local window = hl.get_active_window()
+  local wow = window ~= nil and window.class == "steam_app_default" and window.title == "World of Warcraft"
+  hl.config({ misc = { focus_on_activate = not wow } })
+end
+
+hl.on("window.active", update_focus_on_activate)
+update_focus_on_activate()

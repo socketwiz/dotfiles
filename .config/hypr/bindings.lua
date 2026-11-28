@@ -47,3 +47,22 @@ o.bind("SUPER + SHIFT + R", "Toggle recording", os.getenv("HOME") .. "/.local/bi
 --   SHIFT + SLASH (1password), SHIFT + ALT + A (grok), SHIFT + C / SHIFT + E
 --   (hey), SHIFT + Y (youtube), SHIFT + ALT + G (whatsapp), SHIFT + CTRL + G
 --   (google messages), SHIFT + P (google photos), SHIFT + X / SHIFT + ALT + X.
+
+-- Ignore SUPER + W (close window) and SUPER + F (full screen) while WoW is
+-- focused, so a stray Super press in game can't close or un-fullscreen it.
+-- Same match as the WoW window rules in windows.lua.
+local function wow_focused()
+  local window = hl.get_active_window()
+  return window ~= nil and window.class == "steam_app_default" and window.title == "World of Warcraft"
+end
+
+local function unless_wow(dispatcher)
+  return function()
+    if not wow_focused() then
+      hl.dispatch(dispatcher)
+    end
+  end
+end
+
+o.rebind("SUPER + W", "Close window", unless_wow(hl.dsp.window.close()))
+o.rebind("SUPER + F", "Full screen", unless_wow(hl.dsp.window.fullscreen({ mode = "fullscreen" })))
