@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
-# bot-loop: implement and merge Forgejo tickets unattended until a deadline or
-# through a ticket list, then raise a notification that stays up until
-# dismissed.
+# bot-loop: implement and merge Forgejo tickets unattended until a deadline,
+# until the backlog is empty, or through a ticket list, then write a report
+# and raise a notification that stays up until dismissed.
 #
 # Usage: bot-loop <owner/repo> <duration>     e.g. bot-loop zolmok/neomacs 1h
+#        bot-loop <owner/repo> all            e.g. bot-loop zolmok/neomacs all
 #        bot-loop <owner/repo> <ticket>...    e.g. bot-loop zolmok/neomacs 1 2 35
 #
-# Each iteration runs /bot-implement-ticket, then /bot-merge-ready, each as a
-# fresh headless Claude session in the dedicated clone ~/src/minipc/<repo>-bot.
+# Each iteration runs /bot-implement-ticket, then /bot-merge-ready, then
+# /bot-post-merge when something was merged, each as a fresh headless Claude
+# session in the dedicated clone ~/src/minipc/<repo>-bot.
 # The deadline is only checked between iterations: an iteration running when
-# it passes finishes, merge included. The loop also stops early when there is
-# nothing left to do or a run reports an error.
+# it passes finishes, merge included. `all` runs until there is nothing left
+# to do, with ALL_MAX as a safety deadline. Both stop early when there is
+# nothing left to do or a run reports an error that looks systemic.
+#
+# An implement error on a ticket doesn't stop the loop: the next iteration
+# retries it (the bot resumes in-progress tickets first). A second error in a
+# row on the same ticket labels it needs-human and the loop moves on; an error
+# on a different ticket right after that, or one before any ticket was picked,
+# stops the loop.
 #
 # With a ticket list, only those tickets are implemented and merged, in the
 # given order: a ticket must be merged before the next one starts, and the loop
@@ -22,9 +31,12 @@ set -u
 # How long to keep re-checking a PR whose CI is still running, and how often
 CI_WAIT_MAX=1800
 CI_POLL=120
+# Safety deadline for `all`
+ALL_MAX=$(( 12 * 3600 ))
 
 usage() {
     echo "Usage: bot-loop <owner/repo> <duration, e.g. 1h or 90m>" >&2
+    echo "       bot-loop <owner/repo> all" >&2
     echo "       bot-loop <owner/repo> <ticket>..., e.g. 1 2 35 16" >&2
     exit 1
 }
@@ -41,6 +53,7 @@ else
     (( $# == 2 )) || usage
     duration=$2
     case "$duration" in
+        all) secs=$ALL_MAX ;;
         *h) [[ "${duration%h}" =~ ^[0-9]+$ ]] || usage; secs=$(( ${duration%h} * 3600 )) ;;
         *m) [[ "${duration%m}" =~ ^[0-9]+$ ]] || usage; secs=$(( ${duration%m} * 60 )) ;;
         *) usage ;;
@@ -63,6 +76,8 @@ fi
 log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bot-loop"
 mkdir -p "$log_dir"
 log="$log_dir/${repo//\//_}-$(date +%Y%m%d-%H%M%S).log"
+report="${log%.log}.md"
+start_ts=$(date +%s)
 
 # Set DBUS address in case this runs outside the desktop session's environment
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
@@ -75,6 +90,120 @@ merged=()
 needs_human=()
 waiting="-"
 stop_reason="interrupted"
+errors=()              # "HH:MM step #ticket" per error result
+last_error_ticket=""   # ticket of the previous iteration's implement error
+declare -A first_start # ticket -> epoch its first implement run started
+declare -A merged_at   # ticket (or prN) -> epoch it was first seen merged
+declare -A pr_of       # ticket -> PR number
+declare -A reason_of   # ticket -> why the loop set it aside
+merged_round=()        # what the last merge_ready merged, for /bot-post-merge
+pm_gaps=()             # /bot-post-merge results, as "#n" entries
+pm_migrations=()
+pm_review_closed=()
+pm_review_corrected=()
+
+# Format seconds as "1h 05m" or "12m"
+fmt_dur() {
+    local m=$(( $1 / 60 ))
+    if (( m >= 60 )); then printf '%dh %02dm' $(( m / 60 )) $(( m % 60 )); else printf '%dm' "$m"; fi
+}
+
+# One report line for an entry like "#12" or "#pr57"
+ticket_line() {
+    local t=${1#\#} issue title url line
+    if [[ "$t" == pr* ]]; then
+        echo "- PR #${t#pr} (no linked ticket)"
+        return
+    fi
+    issue=$(tea api --login minipc-bot "/repos/$repo/issues/$t" 2>/dev/null)
+    title=$(jq -r '.title // "?"' <<<"$issue" 2>/dev/null)
+    url=$(jq -r '.html_url // empty' <<<"$issue" 2>/dev/null)
+    line="- [#$t]($url) ${title:-?}"
+    [[ -n "${pr_of[$t]:-}" && -n "$url" ]] && line+=", PR [#${pr_of[$t]}](${url%/issues/*}/pulls/${pr_of[$t]})"
+    [[ -n "${first_start[$t]:-}" && -n "${merged_at[$t]:-}" ]] &&
+        line+=", $(fmt_dur $(( merged_at[$t] - first_start[$t] )))"
+    [[ -n "${reason_of[$t]:-}" ]] && line+=": ${reason_of[$t]}"
+    echo "$line"
+}
+
+# All open issues as one JSON array (the API pages at 50)
+open_issues() {
+    local page=1 batch all='[]'
+    while :; do
+        batch=$(tea api --login minipc-bot "/repos/$repo/issues?state=open&type=issues&limit=50&page=$page") || return 1
+        [[ "$(jq length <<<"$batch")" == 0 ]] && break
+        all=$(jq -s add <<<"$all $batch")
+        (( page++ ))
+    done
+    echo "$all"
+}
+
+# Write the run's Markdown report to $report
+write_report() {
+    local now t issues
+    now=$(date +%s)
+    {
+        echo "# bot-loop: $repo"
+        echo
+        echo "- Ran $(date -d "@$start_ts" '+%F %H:%M') to $(date -d "@$now" '+%H:%M') ($(fmt_dur $(( now - start_ts ))))"
+        echo "- Stopped: $stop_reason"
+        echo "- Log: $log"
+        echo
+        echo "## Merged (${#merged[@]})"
+        echo
+        for t in "${merged[@]}"; do ticket_line "$t"; done
+        (( ${#merged[@]} )) || echo "None."
+        echo
+        echo "## Needs you (${#needs_human[@]})"
+        echo
+        for t in "${needs_human[@]}"; do ticket_line "$t"; done
+        (( ${#needs_human[@]} )) || echo "None."
+        if [[ "$waiting" != "-" ]]; then
+            echo
+            echo "## Still waiting on CI"
+            echo
+            echo "${waiting//,/, }"
+        fi
+        echo
+        echo "## Post-merge checks"
+        echo
+        echo "Details are in each ticket's \`post-merge: acceptance criteria\` comment."
+        echo
+        echo "Acceptance criteria not fully met (${#pm_gaps[@]}):"
+        for t in "${pm_gaps[@]}"; do ticket_line "$t"; done
+        (( ${#pm_gaps[@]} )) || echo "None."
+        echo
+        echo "Migrations to run in your checkout (${#pm_migrations[@]}):"
+        for t in "${pm_migrations[@]}"; do ticket_line "$t"; done
+        (( ${#pm_migrations[@]} )) || echo "None."
+        echo
+        echo "- Review tickets closed as not needed: ${pm_review_closed[*]:-none}"
+        echo "- Review tickets corrected: ${pm_review_corrected[*]:-none}"
+        if (( ${#errors[@]} )); then
+            echo
+            echo "## Errors (${#errors[@]})"
+            echo
+            printf -- '- %s\n' "${errors[@]}"
+        fi
+        echo
+        echo "## Backlog left"
+        echo
+        if issues=$(open_issues); then
+            jq -r '
+                def has($l): any(.labels[]; .name == $l);
+                def nums: map("#\(.number)") | sort_by(.[1:] | tonumber) | join(" ") | if . == "" then "none" else . end;
+                [
+                  "- Ready: " + (map(select(has("status/ready") and (has("source/review") | not) and (has("needs-human") | not))) | nums),
+                  "- In progress: " + (map(select(has("status/in-progress") and (has("needs-human") | not))) | nums),
+                  "- In review (PR open): " + (map(select(has("status/in-review") and (has("needs-human") | not))) | nums),
+                  "- Needs human: " + (map(select(has("needs-human"))) | nums),
+                  "- Review cleanup (source/review, not queued): " + (map(select(has("source/review") and (has("needs-human") | not))) | nums)
+                ] | .[]' <<<"$issues"
+        else
+            echo "Could not list open issues."
+        fi
+    } >"$report"
+}
 
 # Urgency must be critical to stay up until dismissed (see stand_up)
 notify_done() {
@@ -82,8 +211,9 @@ notify_done() {
     body+=$'\n'"Merged: ${merged[*]:-none}"
     body+=$'\n'"Needs human: ${needs_human[*]:-none}"
     [[ "$waiting" != "-" ]] && body+=$'\n'"Waiting on CI: $waiting"
-    body+=$'\n'"Log: $log"
+    body+=$'\n'"Report: $report"
     echo "$body" | tee -a "$log"
+    write_report
     notify-send "Bot loop: $repo" "$body" -i dialog-information -u critical --expire-time=0
 }
 trap notify_done EXIT
@@ -118,15 +248,22 @@ add_tickets() {
 # $1 is the arguments for /bot-merge-ready. Sets $merged_now.
 merge_ready() {
     merged_now=0
+    merged_round=()
     local ci_deadline=$(( $(date +%s) + CI_WAIT_MAX ))
     while :; do
         run_bot "/bot-merge-ready $1"
         case "$(awk '{print $2}' <<<"$result")" in
             ok) ;;
-            error) stop_reason="merge error"; exit 1 ;;
+            error) errors+=("$(date +%H:%M) merge"); stop_reason="merge error"; exit 1 ;;
             *) stop_reason="merge run gave no BOT-RESULT"; exit 1 ;;
         esac
         [[ "$(field merged)" != "-" ]] && merged_now=1
+        local t
+        for t in $(field merged | tr ',' ' '); do
+            [[ "$t" == "-" || -n "${merged_at[$t]:-}" ]] && continue
+            merged_at[$t]=$(date +%s)
+            merged_round+=("$t")
+        done
         add_tickets merged "$(field merged)"
         add_tickets needs_human "$(field needs-human)"
         waiting=$(field waiting)
@@ -134,6 +271,46 @@ merge_ready() {
         (( $(date +%s) + CI_POLL < ci_deadline )) || break
         sleep "$CI_POLL"
     done
+}
+
+# Note the ticket and PR from an implement run's $result; $1 is when it started
+note_impl() {
+    local t p
+    t=$(field ticket)
+    p=$(field pr)
+    [[ -z "$t" || "$t" == "-" ]] && return
+    first_start[$t]=${first_start[$t]:-$1}
+    [[ -n "$p" && "$p" != "-" ]] && pr_of[$t]=$p
+}
+
+# Label a ticket needs-human so the bot stops selecting it; $2 is the reason.
+# Exits if the label can't be added, since the bot would pick it up again.
+set_aside() {
+    if ! tea issues edit --login minipc-bot --repo "$repo" --add-labels needs-human "$1" >>"$log" 2>&1; then
+        stop_reason="could not label #$1 needs-human"
+        exit 1
+    fi
+    tea comments add --login minipc-bot --repo "$repo" "$1" \
+        "bot-loop set this ticket aside: $2. The run log is $log on the desktop." >>"$log" 2>&1
+    add_tickets needs_human "$1"
+    reason_of[$1]=$2
+}
+
+# Run /bot-post-merge on what the last merge_ready merged. Its failure is only
+# recorded: the merge is done, and the next ticket doesn't depend on it.
+post_merge() {
+    (( ${#merged_round[@]} )) || return 0
+    run_bot "/bot-post-merge $repo ${merged_round[*]}"
+    case "$(awk '{print $2}' <<<"$result")" in
+        ok)
+            add_tickets pm_gaps "$(field gaps)"
+            add_tickets pm_migrations "$(field migrations)"
+            add_tickets pm_review_closed "$(field review-closed)"
+            add_tickets pm_review_corrected "$(field review-corrected)"
+            ;;
+        error) errors+=("$(date +%H:%M) post-merge of ${merged_round[*]}") ;;
+        *) errors+=("$(date +%H:%M) post-merge of ${merged_round[*]} gave no BOT-RESULT") ;;
+    esac
 }
 
 ticket_closed() {
@@ -149,17 +326,20 @@ if (( ${#tickets[@]} )); then
             continue
         fi
 
+        started=$(date +%s)
         run_bot "/bot-implement-ticket $repo --ticket $ticket"
+        note_impl "$started"
         impl=$(awk '{print $2}' <<<"$result")
         case "$impl" in
             pr-opened|pr-updated|nothing-ready) ;;
             needs-human) add_tickets needs_human "$ticket"; stop_reason="#$ticket needs a human"; exit 1 ;;
             blocked) stop_reason="#$ticket is blocked by an open ticket"; exit 1 ;;
-            error) stop_reason="implement error (ticket $ticket)"; exit 1 ;;
+            error) errors+=("$(date +%H:%M) implement #$ticket"); stop_reason="implement error (ticket $ticket)"; exit 1 ;;
             *) stop_reason="implement run gave no BOT-RESULT (ticket $ticket)"; exit 1 ;;
         esac
 
         merge_ready "$repo --ticket $ticket"
+        post_merge
         if [[ " ${merged[*]} " != *" #$ticket "* ]]; then
             stop_reason="#$ticket was not merged"
             exit 1
@@ -170,23 +350,47 @@ if (( ${#tickets[@]} )); then
 fi
 
 deadline=$(( $(date +%s) + secs ))
-echo "bot-loop started on $repo, runs until about $(date -d "@$deadline" +%H:%M) (finishing the iteration in progress)"
+if [[ "$duration" == all ]]; then
+    echo "bot-loop started on $repo, runs until the backlog is done (safety stop about $(date -d "@$deadline" +%H:%M))"
+else
+    echo "bot-loop started on $repo, runs until about $(date -d "@$deadline" +%H:%M) (finishing the iteration in progress)"
+fi
 echo "Log: $log"
 while (( $(date +%s) < deadline )); do
+    started=$(date +%s)
     run_bot "/bot-implement-ticket $repo"
+    note_impl "$started"
     impl=$(awk '{print $2}' <<<"$result")
+    ticket=$(field ticket)
     case "$impl" in
         pr-opened|pr-updated|nothing-ready|blocked) ;;
-        needs-human) add_tickets needs_human "$(field ticket)" ;;
-        error) stop_reason="implement error (ticket $(field ticket))"; exit 1 ;;
+        needs-human) add_tickets needs_human "$ticket" ;;
+        error)
+            if [[ -z "$ticket" || "$ticket" == "-" ]]; then
+                errors+=("$(date +%H:%M) implement, before a ticket was picked")
+                stop_reason="implement error before a ticket was picked"
+                exit 1
+            fi
+            errors+=("$(date +%H:%M) implement #$ticket")
+            if [[ "$ticket" == "$last_error_ticket" ]]; then
+                set_aside "$ticket" "two implement runs in a row ended in error"
+            elif [[ -n "$last_error_ticket" ]]; then
+                stop_reason="implement errors on #$last_error_ticket then #$ticket, looks systemic"
+                exit 1
+            fi
+            ;;
         *) stop_reason="implement run gave no BOT-RESULT"; exit 1 ;;
     esac
+    # Remember an error ticket for the next iteration; a set-aside ticket stays
+    # remembered so that an error on the next ticket stops the loop
+    [[ "$impl" == error ]] && last_error_ticket=$ticket || last_error_ticket=""
 
     merge_ready "$repo"
+    post_merge
 
     if [[ "$impl" == "nothing-ready" || "$impl" == "blocked" ]] && (( ! merged_now )); then
-        stop_reason="$impl"
+        [[ "$duration" == all && "$impl" == "nothing-ready" ]] && stop_reason="backlog done" || stop_reason="$impl"
         exit 0
     fi
 done
-stop_reason="deadline reached"
+[[ "$duration" == all ]] && stop_reason="safety limit reached ($(fmt_dur "$ALL_MAX"))" || stop_reason="deadline reached"
