@@ -546,7 +546,14 @@ Panel {
     for (var i = 0; i < list.length; i++) {
       var entry = list[i] || {}
       var percent = Number(entry.percent)
-      if (percent >= 0) out.push(limitWindow(entry.label, percent, entry.resetsAt, entry.title))
+      if (percent >= 0) {
+        var w = limitWindow(entry.label, percent, entry.resetsAt, entry.title)
+        // Google's quota answer for Antigravity has no Gemini group, so the
+        // agy collector fills Session/Weekly from the Claude/GPT group.
+        if (p.providerId === "agy" && (w.title === "Session" || w.title === "Weekly"))
+          w.title = w.title === "Session" ? "Claude/GPT 5h" : "Claude/GPT wk"
+        out.push(w)
+      }
     }
     return out
   }
@@ -824,9 +831,11 @@ Panel {
   function iconCandidatesForProvider(p, surfaceColor) {
     if (!p) return []
     var candidates = []
+    // ~/.local/bin/agy-gemini-quota's record wears Antigravity's mark.
+    var id = p.providerId === "agy-gemini" ? "agy" : p.providerId
     if (colorLuminance(surfaceColor || Commons.Color.background) >= 0.5)
-      candidates.push(Qt.resolvedUrl("assets/" + p.providerId + "-light.svg"))
-    candidates.push(Qt.resolvedUrl("assets/" + p.providerId + ".svg"))
+      candidates.push(Qt.resolvedUrl("assets/" + id + "-light.svg"))
+    candidates.push(Qt.resolvedUrl("assets/" + id + ".svg"))
     return candidates
   }
 
