@@ -284,6 +284,12 @@ merge_ready() {
             error) errors+=("$(date +%H:%M) merge"); stop_reason="merge error"; exit 1 ;;
             *) stop_reason="merge run gave no BOT-RESULT"; exit 1 ;;
         esac
+        # Merging nothing, it found main's CI failing: more work would only
+        # land on a broken main, so stop for a human (the log has the run)
+        if [[ "$(field main)" == red ]]; then
+            stop_reason="main is failing CI; fix it, then run bot-loop again"
+            exit 1
+        fi
         [[ "$(field merged)" != "-" ]] && merged_now=1
         local t
         for t in $(field merged | tr ',' ' '); do
