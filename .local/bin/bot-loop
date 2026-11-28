@@ -178,9 +178,15 @@ write_report() {
         for t in "${pm_gaps[@]}"; do ticket_line "$t"; done
         (( ${#pm_gaps[@]} )) || echo "None."
         echo
-        echo "Follow-ups filed for the gaps (${#pm_followups[@]}), waiting for you: remove \`source/review\` to queue one:"
+        echo "Follow-ups filed for the gaps (${#pm_followups[@]}), labeled \`source/review\` when filed: remove it to queue one:"
         for t in "${pm_followups[@]}"; do ticket_line "$t"; done
         (( ${#pm_followups[@]} )) || echo "None."
+        # Post-merge files nothing new for a ticket that already has a
+        # follow-up, or is one, so fewer follow-ups than gaps is expected
+        if (( ${#pm_gaps[@]} > ${#pm_followups[@]} )); then
+            echo
+            echo "A ticket with gaps and no follow-up above had its gaps added to its existing follow-up, or is itself a follow-up; its acceptance criteria comment says which."
+        fi
         echo
         echo "Migrations added (${#pm_migrations[@]}):"
         for t in "${pm_migrations[@]}"; do ticket_line "$t"; done
@@ -203,15 +209,17 @@ write_report() {
         echo "## Backlog left"
         echo
         if issues=$(open_issues); then
-            jq -r '
+            # Follow-ups filed this run are listed under Post-merge checks
+            jq -r --arg filed " ${pm_followups[*]} " '
                 def has($l): any(.labels[]; .name == $l);
+                def filed: .number as $n | $filed | contains(" #\($n) ");
                 def nums: map("#\(.number)") | sort_by(.[1:] | tonumber) | join(" ") | if . == "" then "none" else . end;
                 [
                   "- Ready: " + (map(select(has("status/ready") and (has("source/review") | not) and (has("needs-human") | not))) | nums),
                   "- In progress: " + (map(select(has("status/in-progress") and (has("needs-human") | not))) | nums),
                   "- In review (PR open): " + (map(select(has("status/in-review") and (has("needs-human") | not))) | nums),
                   "- Needs human: " + (map(select(has("needs-human"))) | nums),
-                  "- Review cleanup (source/review, not queued): " + (map(select(has("source/review") and (has("needs-human") | not))) | nums)
+                  "- Review cleanup (source/review, not queued): " + (map(select(has("source/review") and (has("needs-human") | not) and (filed | not))) | nums)
                 ] | .[]' <<<"$issues"
         else
             echo "Could not list open issues."
@@ -337,8 +345,10 @@ post_merge() {
             add_tickets pm_review_closed "$(field review-closed)"
             add_tickets pm_review_corrected "$(field review-corrected)"
             ;;
-        error) errors+=("$(date +%H:%M) post-merge of ${merged_round[*]}") ;;
-        *) errors+=("$(date +%H:%M) post-merge of ${merged_round[*]} gave no BOT-RESULT") ;;
+        # It may have filed follow-ups before failing, which only their
+        # tickets show
+        error) errors+=("$(date +%H:%M) post-merge of ${merged_round[*]}: check those tickets for follow-ups it may have filed") ;;
+        *) errors+=("$(date +%H:%M) post-merge of ${merged_round[*]} gave no BOT-RESULT: check those tickets for follow-ups it may have filed") ;;
     esac
 }
 
