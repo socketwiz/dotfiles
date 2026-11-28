@@ -174,12 +174,12 @@ write_report() {
         for t in "${pm_gaps[@]}"; do ticket_line "$t"; done
         (( ${#pm_gaps[@]} )) || echo "None."
         echo
-        echo "Migrations added (${#pm_migrations[@]}), run on the dev database by post-merge:"
+        echo "Migrations added (${#pm_migrations[@]}):"
         for t in "${pm_migrations[@]}"; do ticket_line "$t"; done
         (( ${#pm_migrations[@]} )) || echo "None."
         if (( ${#pm_migrate_problems[@]} )); then
             echo
-            echo "**Dev migrations not run** (see the post-merge output in the log):"
+            echo "**Dev migrations not run**: run them yourself (\`npm run db:migrate\` or the project's equivalent); the post-merge output in the log says why:"
             printf -- '- %s\n' "${pm_migrate_problems[@]}"
         fi
         echo
@@ -217,7 +217,11 @@ notify_done() {
     body+=$'\n'"Merged: ${merged[*]:-none}"
     body+=$'\n'"Needs human: ${needs_human[*]:-none}"
     [[ "$waiting" != "-" ]] && body+=$'\n'"Waiting on CI: $waiting"
-    (( ${#pm_migrate_problems[@]} )) && body+=$'\n'"Dev migrations not run: ${pm_migrate_problems[*]}"
+    if (( ${#pm_migrate_problems[@]} )); then
+        local problems
+        problems=$(printf '%s; ' "${pm_migrate_problems[@]}")
+        body+=$'\n'"Dev migrations not run: ${problems%; }"
+    fi
     body+=$'\n'"Report: $report"
     echo "$body" | tee -a "$log"
     write_report
@@ -312,10 +316,14 @@ post_merge() {
         ok)
             add_tickets pm_gaps "$(field gaps)"
             add_tickets pm_migrations "$(field migrations)"
-            case "$(field migrate)" in
-                ran|-|"") ;;
-                *) pm_migrate_problems+=("$(field migrate) after merging ${merged_round[*]}") ;;
-            esac
+            # Only ran, or - for no migrations, is fine; a missing value
+            # after migrations were added means nobody knows if they ran
+            local migrate
+            migrate=$(field migrate)
+            if [[ "$migrate" != ran && "$migrate" != - ]] &&
+                [[ -n "$(field migrations)" && "$(field migrations)" != - ]]; then
+                pm_migrate_problems+=("${migrate:-unknown} after merging ${merged_round[*]/#/#}")
+            fi
             add_tickets pm_review_closed "$(field review-closed)"
             add_tickets pm_review_corrected "$(field review-corrected)"
             ;;
