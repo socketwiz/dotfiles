@@ -99,6 +99,7 @@ declare -A reason_of   # ticket -> why the loop set it aside
 merged_round=()        # what the last merge_ready merged, for /bot-post-merge
 pm_gaps=()             # /bot-post-merge results, as "#n" entries
 pm_migrations=()
+pm_migrate_problems=() # "skipped|failed after merging 3 4": dev migrations not run
 pm_review_closed=()
 pm_review_corrected=()
 
@@ -173,9 +174,14 @@ write_report() {
         for t in "${pm_gaps[@]}"; do ticket_line "$t"; done
         (( ${#pm_gaps[@]} )) || echo "None."
         echo
-        echo "Migrations to run in your checkout (${#pm_migrations[@]}):"
+        echo "Migrations added (${#pm_migrations[@]}), run on the dev database by post-merge:"
         for t in "${pm_migrations[@]}"; do ticket_line "$t"; done
         (( ${#pm_migrations[@]} )) || echo "None."
+        if (( ${#pm_migrate_problems[@]} )); then
+            echo
+            echo "**Dev migrations not run** (see the post-merge output in the log):"
+            printf -- '- %s\n' "${pm_migrate_problems[@]}"
+        fi
         echo
         echo "- Review tickets closed as not needed: ${pm_review_closed[*]:-none}"
         echo "- Review tickets corrected: ${pm_review_corrected[*]:-none}"
@@ -211,6 +217,7 @@ notify_done() {
     body+=$'\n'"Merged: ${merged[*]:-none}"
     body+=$'\n'"Needs human: ${needs_human[*]:-none}"
     [[ "$waiting" != "-" ]] && body+=$'\n'"Waiting on CI: $waiting"
+    (( ${#pm_migrate_problems[@]} )) && body+=$'\n'"Dev migrations not run: ${pm_migrate_problems[*]}"
     body+=$'\n'"Report: $report"
     echo "$body" | tee -a "$log"
     write_report
@@ -305,6 +312,10 @@ post_merge() {
         ok)
             add_tickets pm_gaps "$(field gaps)"
             add_tickets pm_migrations "$(field migrations)"
+            case "$(field migrate)" in
+                ran|-|"") ;;
+                *) pm_migrate_problems+=("$(field migrate) after merging ${merged_round[*]}") ;;
+            esac
             add_tickets pm_review_closed "$(field review-closed)"
             add_tickets pm_review_corrected "$(field review-corrected)"
             ;;
