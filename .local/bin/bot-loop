@@ -98,6 +98,8 @@ declare -A pr_of       # ticket -> PR number
 declare -A reason_of   # ticket -> why the loop set it aside
 merged_round=()        # what the last merge_ready merged, for /bot-post-merge
 pm_gaps=()             # /bot-post-merge results, as "#n" entries
+pm_app_checked=()
+pm_followups=()
 pm_migrations=()
 pm_migrate_problems=() # "skipped|failed after merging 3 4": dev migrations not run
 pm_review_closed=()
@@ -168,11 +170,17 @@ write_report() {
         echo
         echo "## Post-merge checks"
         echo
-        echo "Details are in each ticket's \`post-merge: acceptance criteria\` comment."
+        echo "Details are in each ticket's \`post-merge: acceptance criteria\` and \`post-merge: checked in the running app\` comments."
+        echo
+        echo "- Checked in the running app: ${pm_app_checked[*]:-none}"
         echo
         echo "Acceptance criteria not fully met (${#pm_gaps[@]}):"
         for t in "${pm_gaps[@]}"; do ticket_line "$t"; done
         (( ${#pm_gaps[@]} )) || echo "None."
+        echo
+        echo "Follow-ups filed for the gaps (${#pm_followups[@]}), waiting for you: remove \`source/review\` to queue one:"
+        for t in "${pm_followups[@]}"; do ticket_line "$t"; done
+        (( ${#pm_followups[@]} )) || echo "None."
         echo
         echo "Migrations added (${#pm_migrations[@]}):"
         for t in "${pm_migrations[@]}"; do ticket_line "$t"; done
@@ -315,6 +323,8 @@ post_merge() {
     case "$(awk '{print $2}' <<<"$result")" in
         ok)
             add_tickets pm_gaps "$(field gaps)"
+            add_tickets pm_app_checked "$(field app-checked)"
+            add_tickets pm_followups "$(field followups)"
             add_tickets pm_migrations "$(field migrations)"
             # Only ran, or - for no migrations, is fine; a missing value
             # after migrations were added means nobody knows if they ran
