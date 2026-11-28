@@ -120,18 +120,6 @@
 .local/bin/__pycache__/
 .zshrc.local
 
-# Allow .claude folder
-!/.claude/
-# Ignore everything inside it
-.claude/*
-# Allow only specific files
-!/.claude/settings.json
-!/.claude/statusline.sh
-!/.claude/hooks/
-.claude/hooks/*
-!/.claude/hooks/*.sh
-!/.claude/hooks/*.py
-
 # Allow only listed .emacs.d content
 !/.emacs.d/
 !/.emacs.d/dashboard.el
