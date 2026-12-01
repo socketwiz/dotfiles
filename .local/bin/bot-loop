@@ -82,6 +82,9 @@ start_ts=$(date +%s)
 # Set DBUS address in case this runs outside the desktop session's environment
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude/profiles/personal}"
+# Scratch copies go on disk: /tmp is a tmpfs, so leftovers there use RAM
+export TMPDIR="$HOME/tmp"
+mkdir -p "$TMPDIR"
 # A third review round rarely approves what the second didn't, and costs
 # ~4 minutes per ticket; the review gate reads this
 export REVIEW_GATE_MAX_ROUNDS=2
