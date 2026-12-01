@@ -40,6 +40,10 @@ o.bind("SUPER + ALT + SHIFT + F", "File manager (cwd)", 'uwsm-app -- thunar "$(o
 -- assumption the script was missing, but it exists on this machine.
 o.bind("SUPER + SHIFT + R", "Toggle recording", os.getenv("HOME") .. "/.local/bin/obs-record-toggle")
 
+-- Toggle the BenQ RD280U between native 3:2 (3840x2560 @ 1.25x) and
+-- 16:9 4K recording mode (3840x2160 @ 1.5x).
+o.bind("SUPER + SHIFT + ALT + R", "Toggle 4K monitor mode", os.getenv("HOME") .. "/.local/bin/monitor-4k-toggle")
+
 -- Bindings dropped in the 4.0 port because Omarchy's defaults now match:
 --   SHIFT + B / SHIFT + ALT + B
 --   (browser), SHIFT + M (spotify), SHIFT + ALT + M (cliamp), SHIFT + N
