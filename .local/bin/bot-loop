@@ -6,6 +6,11 @@
 # Usage: bot-loop <owner/repo> <duration>     e.g. bot-loop zolmok/neomacs 1h
 #        bot-loop <owner/repo> all            e.g. bot-loop zolmok/neomacs all
 #        bot-loop <owner/repo> <ticket>...    e.g. bot-loop zolmok/neomacs 1 2 35
+#        bot-loop stop <owner/repo>           e.g. bot-loop stop zolmok/neomacs
+#
+# `stop` asks the repo's running loop to stop once the ticket in progress is
+# done: it finishes that ticket (merge and post-merge included), starts no
+# other, and writes its report as usual.
 #
 # Each iteration runs /bot-implement-ticket, then /bot-merge-ready, then
 # /bot-post-merge when something was merged, each as a fresh headless Claude
@@ -61,8 +66,29 @@ usage() {
     echo "Usage: bot-loop <owner/repo> <duration, e.g. 1h or 90m>" >&2
     echo "       bot-loop <owner/repo> all" >&2
     echo "       bot-loop <owner/repo> <ticket>..., e.g. 1 2 35 16" >&2
+    echo "       bot-loop stop <owner/repo>" >&2
     exit 1
 }
+
+# The file that asks a repo's loop to stop; $1 is owner/repo
+stop_file() {
+    echo "${XDG_STATE_HOME:-$HOME/.local/state}/bot-loop/${1//\//_}.stop"
+}
+
+if [[ "${1:-}" == stop ]]; then
+    repo=${2:-}
+    { [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && (( $# == 2 )); } || usage
+    lock="$HOME/src/minipc/${repo#*/}-bot/.git/bot-loop.lock"
+    # The loop holds this lock while it runs; getting it means none is running
+    if [[ ! -e "$lock" ]] || flock -n "$lock" true; then
+        echo "No bot-loop is running for $repo" >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$(stop_file "$repo")")"
+    touch "$(stop_file "$repo")"
+    echo "Asked the $repo loop to stop after the ticket in progress"
+    exit 0
+fi
 
 repo=${1:-}
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage
@@ -124,6 +150,8 @@ if ! flock -n 9; then
     echo "Another bot-loop is already running in $clone" >&2
     exit 1
 fi
+# A stop asked for while no loop of this repo ran is not for this one
+rm -f "$(stop_file "$repo")"
 
 log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bot-loop"
 mkdir -p "$log_dir"
@@ -521,6 +549,15 @@ post_merge() {
     esac
 }
 
+# True, setting stop_reason, when `bot-loop stop` asked this loop to stop
+stop_requested() {
+    [[ -e "$(stop_file "$repo")" ]] || return 1
+    rm -f "$(stop_file "$repo")"
+    stop_reason="stopped on request"
+    (( ${#merged[@]} )) && stop_reason+=" after ${merged[-1]}"
+    return 0
+}
+
 ticket_closed() {
     [[ "$(tea api --login minipc-bot "/repos/$repo/issues/$1" | jq -r .state)" == closed ]]
 }
@@ -529,6 +566,7 @@ if (( ${#tickets[@]} )); then
     echo "bot-loop started on $repo, tickets in order: ${tickets[*]}"
     echo "Log: $log"
     for ticket in "${tickets[@]}"; do
+        stop_requested && exit 0
         if ticket_closed "$ticket"; then
             echo "$(date +%H:%M) #$ticket already closed, skipping"
             continue
@@ -565,6 +603,7 @@ else
 fi
 echo "Log: $log"
 while (( $(date +%s) < deadline )); do
+    stop_requested && exit 0
     started=$(date +%s)
     run_bot "/bot-implement-ticket $repo"
     note_impl "$started"
