@@ -33,6 +33,29 @@ CI_WAIT_MAX=1800
 CI_POLL=120
 # Safety deadline for `all`
 ALL_MAX=$(( 12 * 3600 ))
+# How often to record the unit's biggest processes (runs peak at 14-17 GB
+# and systemd-oomd killed one on 2026-12-04; this shows what peaks)
+MEM_POLL=30
+# The service's limits on this 30 GB, 16-core machine, so a run can't starve
+# the desktop or get the whole session killed: past MEMORY_HIGH the kernel
+# reclaims and slows the service down instead of letting it grow; MEMORY_MAX
+# is the hard stop, which kills inside the service only; SWAP_MAX keeps it
+# from pushing the desktop's memory out to swap; CPU_WEIGHT 50 (systemd's
+# default is 100) lets interactive work win the CPU while both are busy.
+# Runs peaked at 16.5 GB with 5 GB of swap on 2026-12-04
+MEMORY_HIGH=14G
+MEMORY_MAX=20G
+SWAP_MAX=2G
+CPU_WEIGHT=50
+# Vitest's workers per run; its default is one per core but one (15 here),
+# each ~700 MB, plus as many headless Chromes for story tests. The bot and
+# its review gate both read it. 4 ran packages/ui's 875 tests in 51 s, where
+# 15 took 49 s
+VITEST_WORKERS=6
+# Node's heap cap in MB. Left unset, Node sizes it from the unit's
+# MEMORY_HIGH: 2240 MB under 14G, below the ~2.5 GB the crm typecheck
+# needs, so tsc and tsserver died of heap OOM ~30 times on 2026-12-05
+NODE_HEAP_MB=6144
 
 usage() {
     echo "Usage: bot-loop <owner/repo> <duration, e.g. 1h or 90m>" >&2
@@ -66,6 +89,35 @@ if [[ ! -d "$clone/.git" ]]; then
     exit 1
 fi
 
+# Run in a systemd user service of its own, so the loop doesn't die with the
+# terminal or session that started it (an OOM kill of a tmux scope took one
+# down on 2026-12-02). Its output goes to the journal; from a terminal this
+# follows it, and Ctrl-C stops only the following.
+if [[ -z "${BOT_LOOP_IN_UNIT:-}" ]]; then
+    unit="bot-loop-${repo#*/}-$(IFS=-; echo "${*:2}")"
+    # Refuse here, where it's seen, rather than in the unit
+    if ! flock -n "$clone/.git/bot-loop.lock" true; then
+        echo "Another bot-loop is already running in $clone" >&2
+        exit 1
+    fi
+    env_args=(--setenv=BOT_LOOP_IN_UNIT=1 --setenv=PATH="$PATH" --setenv=HOME="$HOME")
+    for name in CLAUDE_CONFIG_DIR XDG_STATE_HOME SSH_AUTH_SOCK; do
+        [[ -n "${!name:-}" ]] && env_args+=(--setenv="$name=${!name}")
+    done
+    systemd-run --user --quiet --collect --unit="$unit" \
+        -p WorkingDirectory="$clone" \
+        -p MemoryHigh="$MEMORY_HIGH" -p MemoryMax="$MEMORY_MAX" \
+        -p MemorySwapMax="$SWAP_MAX" -p CPUWeight="$CPU_WEIGHT" \
+        "${env_args[@]}" "$0" "$@" || exit 1
+    echo "Started $unit.service; the loop log is in ${XDG_STATE_HOME:-$HOME/.local/state}/bot-loop"
+    echo "  status: systemctl --user status $unit"
+    echo "  output: journalctl --user -fu $unit -o cat"
+    if [[ -t 1 ]]; then
+        exec journalctl --user -fu "$unit" -o cat
+    fi
+    exit 0
+fi
+
 # One loop per clone: two would fight over the working tree
 exec 9>"$clone/.git/bot-loop.lock"
 if ! flock -n 9; then
@@ -77,6 +129,7 @@ log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bot-loop"
 mkdir -p "$log_dir"
 log="$log_dir/${repo//\//_}-$(date +%Y%m%d-%H%M%S).log"
 report="${log%.log}.md"
+mem_log="${log%.log}.mem"
 start_ts=$(date +%s)
 
 # Set DBUS address in case this runs outside the desktop session's environment
@@ -88,6 +141,8 @@ mkdir -p "$TMPDIR"
 # A third review round rarely approves what the second didn't, and costs
 # ~4 minutes per ticket; the review gate reads this
 export REVIEW_GATE_MAX_ROUNDS=2
+export VITEST_MAX_WORKERS="$VITEST_WORKERS"
+export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=$NODE_HEAP_MB"
 
 merged=()
 needs_human=()
@@ -107,6 +162,7 @@ pm_migrations=()
 pm_migrate_problems=() # "skipped|failed after merging 3 4": dev migrations not run
 pm_review_closed=()
 pm_review_corrected=()
+pm_actions=()          # post-merge's BOT-ACTION lines: steps left to the user
 
 # Format seconds as "1h 05m" or "12m"
 fmt_dur() {
@@ -154,16 +210,19 @@ write_report() {
         echo "- Ran $(date -d "@$start_ts" '+%F %H:%M') to $(date -d "@$now" '+%H:%M') ($(fmt_dur $(( now - start_ts ))))"
         echo "- Stopped: $stop_reason"
         echo "- Log: $log"
+        echo "- Memory samples: $mem_log"
         echo
         echo "## Merged (${#merged[@]})"
         echo
         for t in "${merged[@]}"; do ticket_line "$t"; done
         (( ${#merged[@]} )) || echo "None."
         echo
-        echo "## Needs you (${#needs_human[@]})"
+        echo "## Needs you ($(( ${#needs_human[@]} + ${#pm_actions[@]} )))"
         echo
         for t in "${needs_human[@]}"; do ticket_line "$t"; done
-        (( ${#needs_human[@]} )) || echo "None."
+        # Steps post-merge left to the user; the log has each one's details
+        (( ${#pm_actions[@]} )) && printf -- '- %s\n' "${pm_actions[@]}"
+        (( ${#needs_human[@]} + ${#pm_actions[@]} )) || echo "None."
         if [[ "$waiting" != "-" ]]; then
             echo
             echo "## Still waiting on CI"
@@ -235,6 +294,7 @@ notify_done() {
     local body="Stopped: $stop_reason"
     body+=$'\n'"Merged: ${merged[*]:-none}"
     body+=$'\n'"Needs human: ${needs_human[*]:-none}"
+    (( ${#pm_actions[@]} )) && body+=$'\n'"Steps left to you: ${#pm_actions[@]} (see the report)"
     [[ "$waiting" != "-" ]] && body+=$'\n'"Waiting on CI: $waiting"
     if (( ${#pm_migrate_problems[@]} )); then
         local problems
@@ -246,7 +306,76 @@ notify_done() {
     write_report
     notify-send "Bot loop: $repo" "$body" -i dialog-information -u critical --expire-time=0
 }
-trap notify_done EXIT
+
+# Every MEM_POLL seconds, append to $mem_log the unit's memory and swap, the
+# machine's (so pressure from outside the unit shows too), the memory summed
+# by workspace and program (so 16 small Chromes still show, and which
+# package's tests they serve) and the biggest single processes, each as RAM +
+# swap. A process's workspace is its working directory below a checkout's
+# root (apps/crm, packages/ui), the checkout named as worktree or review gate
+mem_sampler() {
+    local cg
+    cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+    while sleep "$MEM_POLL"; do
+        {
+            # memory.current counts file cache, which can be reclaimed; anon
+            # is the processes' own memory
+            echo "=== $(date +%T) unit $(( $(<"$cg/memory.current") >> 20 ))M," \
+                "anon $(( $(awk '$1 == "anon" { print $2 }' "$cg/memory.stat") >> 20 ))M," \
+                "swap $(( $(<"$cg/memory.swap.current") >> 20 ))M"
+            awk '/^MemAvailable:/ { a = $2 } /^SwapTotal:/ { st = $2 } /^SwapFree:/ { sf = $2 }
+                END { printf "machine: available %dM, swap used %dM, ", a / 1024, (st - sf) / 1024 }' /proc/meminfo
+            echo "load $(cut -d' ' -f1-3 /proc/loadavg)"
+            find "$cg" -name cgroup.procs -exec cat {} + | while read -r pid; do
+                kb=$(awk '/^Vm(RSS|Swap):/ { s += $2 } END { print s + 0 }' "/proc/$pid/status" 2>/dev/null) || continue
+                printf '%s\t%s\t%s\t%s\n' "$kb" "$(cat "/proc/$pid/comm" 2>/dev/null)" \
+                    "$(readlink "/proc/$pid/cwd" 2>/dev/null)" \
+                    "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
+            done | awk -F'\t' -v home="$HOME" '
+                # Where a path sits: the checkout (a ticket worktree, the
+                # review gate copy or the clone) and its workspace below it
+                function place(p,   ws) {
+                    ws = p
+                    if (match(ws, /\/\.claude\/worktrees\/[^\/]+/)) {
+                        ws = substr(ws, RSTART + RLENGTH)
+                        where = "worktree"
+                    } else if (match(ws, /\/review-gate\/review-gate\.[^\/]+/)) {
+                        ws = substr(ws, RSTART + RLENGTH)
+                        where = "review-gate"
+                    } else {
+                        return "-"
+                    }
+                    sub(/^\//, "", ws)
+                    if (match(ws, /^(apps|packages)\/[^\/]+/)) ws = substr(ws, 1, RLENGTH)
+                    else ws = "root"
+                    return where ":" ws
+                }
+                # Keep both ends of a long command line: the start says which
+                # program, the end which package or test it runs
+                function short(s) {
+                    gsub(home, "~", s)
+                    gsub(/~\/src\/minipc\/[^\/ ]+\/\.claude\/worktrees\/[^\/ ]+/, "<wt>", s)
+                    gsub(/~\/\.cache\/review-gate\/review-gate\.[^\/ ]+/, "<gate>", s)
+                    return length(s) > 200 ? substr(s, 1, 90) "…" substr(s, length(s) - 109) : s
+                }
+                {
+                    key = sprintf("%-28s %s", place($3), $2)
+                    n[key]++; t[key] += $1
+                    line[NR] = sprintf("%6dM  %s", $1 / 1024, short($4)); kb[NR] = $1
+                }
+                END {
+                    print "by workspace and program:"
+                    for (c in t) printf "  %6dM %4d  %s\n", t[c] / 1024, n[c], c | "sort -rn | head -10"
+                    close("sort -rn | head -10")
+                    print "biggest:"
+                    for (i in line) printf "%d\t  %s\n", kb[i], line[i] | "sort -rn | head -10 | cut -f2-"
+                }'
+        } >>"$mem_log" 2>/dev/null
+    done
+}
+mem_sampler &
+sampler_pid=$!
+trap 'kill "$sampler_pid" 2>/dev/null; notify_done' EXIT
 
 # Run one bot command headless and set $result to its BOT-RESULT line
 run_bot() {
@@ -255,6 +384,8 @@ run_bot() {
     local out
     out=$(cd "$clone" && claude -p "$1" --dangerously-skip-permissions 2>&1 | tee -a "$log")
     result=$(grep '^BOT-RESULT:' <<<"$out" | tail -n 1)
+    # What the run says the user must do or know, one "#n text" per line
+    actions=$(grep '^BOT-ACTION: ' <<<"$out" | sed 's/^BOT-ACTION: //')
     echo "$(date +%H:%M)   ${result:-no BOT-RESULT}"
 }
 
@@ -353,6 +484,15 @@ post_merge() {
             fi
             add_tickets pm_review_closed "$(field review-closed)"
             add_tickets pm_review_corrected "$(field review-corrected)"
+            local line count=0
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && { pm_actions+=("$line"); (( count++ )); }
+            done <<<"$actions"
+            # A count that doesn't match means lines were lost or garbled, so
+            # the report could say nothing needs doing when something does
+            if [[ "$(field actions)" != "$count" ]]; then
+                pm_actions+=("post-merge of ${merged_round[*]/#/#} said actions=$(field actions) but printed $count BOT-ACTION lines: read its output in the log")
+            fi
             ;;
         # It may have filed follow-ups before failing, which only their
         # tickets show
