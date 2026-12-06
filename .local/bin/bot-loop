@@ -200,10 +200,25 @@ open_issues() {
     echo "$all"
 }
 
+# The programs that dumped core in this run's unit, counted, e.g.
+# "3 tsc, 1 tsserver.js" (a Node heap OOM aborts with a core dump; the
+# samples show size but not deaths). npm wrappers are skipped: they abort
+# only because their child did. Empty when nothing crashed
+crash_summary() {
+    local unit
+    unit=$(basename "$(cut -d: -f3 /proc/self/cgroup)")
+    journalctl --user --since "@$start_ts" -o json \
+        MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1 COREDUMP_USER_UNIT="$unit" 2>/dev/null |
+        jq -r '(.COREDUMP_CMDLINE // "") | select(test("^(\\$\u0027)?npm ") | not)
+            | split(" ") | (map(select(test("\\.bin/|\\.js$"))) + .)[0] | split("/") | last' |
+        sort | uniq -c | sort -rn | awk '{ printf "%s%d %s", (NR > 1 ? ", " : ""), $1, $2 }'
+}
+
 # Write the run's Markdown report to $report
 write_report() {
-    local now t issues
+    local now t issues crashes
     now=$(date +%s)
+    crashes=$(crash_summary)
     {
         echo "# bot-loop: $repo"
         echo
@@ -211,6 +226,7 @@ write_report() {
         echo "- Stopped: $stop_reason"
         echo "- Log: $log"
         echo "- Memory samples: $mem_log"
+        echo "- Crashed (core dumps, e.g. a Node heap OOM): ${crashes:-none}; \`coredumpctl list\` has each"
         echo
         echo "## Merged (${#merged[@]})"
         echo
@@ -382,7 +398,11 @@ run_bot() {
     echo "=== $(date '+%F %T') $1" >>"$log"
     echo "$(date +%H:%M) ${1%% *} ..."
     local out
-    out=$(cd "$clone" && claude -p "$1" --dangerously-skip-permissions 2>&1 | tee -a "$log")
+    # Only the MCP server the bot uses (/bot-post-merge drives the app with
+    # Playwright): the user's others (Zoho, YNAB, ical) cost ~0.5 GB a session
+    out=$(cd "$clone" && claude -p "$1" --dangerously-skip-permissions \
+        --strict-mcp-config --mcp-config '{"mcpServers":{"playwright":{"command":"npx","args":["@playwright/mcp@latest"]}}}' \
+        2>&1 | tee -a "$log")
     result=$(grep '^BOT-RESULT:' <<<"$out" | tail -n 1)
     # What the run says the user must do or know, one "#n text" per line
     actions=$(grep '^BOT-ACTION: ' <<<"$out" | sed 's/^BOT-ACTION: //')
