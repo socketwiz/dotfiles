@@ -1,0 +1,27 @@
+#!/bin/bash
+
+# Prune old mise tool versions after every update. Only tools that would
+# keep at least one installed version are pruned, so tools that no config
+# references (one-off installs like ansible or terraform) are left alone
+# instead of being removed outright.
+#
+# This hook runs before omarchy-update runs `mise up`, so each update
+# prunes the version the previous update replaced. Safe to run by hand.
+
+set -euo pipefail
+
+command -v mise >/dev/null || exit 0
+
+installed=$(mise ls --json)
+prunable=$(mise ls --prunable --json)
+
+mapfile -t tools < <(jq -rn --argjson all "$installed" --argjson old "$prunable" '
+  $old | to_entries[]
+  | select((.value | map(select(.installed)) | length)
+         < ($all[.key] // [] | map(select(.installed)) | length))
+  | .key
+')
+
+(( ${#tools[@]} )) || exit 0
+
+mise prune --yes "${tools[@]}"
