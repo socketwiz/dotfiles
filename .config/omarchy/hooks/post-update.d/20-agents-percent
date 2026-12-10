@@ -26,6 +26,10 @@ if ! patch -s -d "$STAGE" -p1 --no-backup-if-mismatch -r - <"$PATCH" >/dev/null;
   exit 0
 fi
 
+# Stock imports sibling plugins by relative path ("../panels/..."), which
+# don't exist beside the clone; point them at the stock plugins folder.
+sed -i "s|^import \"\.\./|import \"file://${STOCK%/*}/|" "$STAGE"/*.qml
+
 # Same manifest rewrite omarchy-plugin-clone does.
 jq '
   .id = "zolmok.agents" |
