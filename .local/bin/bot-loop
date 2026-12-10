@@ -3,9 +3,9 @@
 # until the backlog is empty, or through a ticket list, then write a report
 # and raise a notification that stays up until dismissed.
 #
-# Usage: bot-loop <owner/repo> <duration>     e.g. bot-loop zolmok/neomacs 1h
-#        bot-loop <owner/repo> all            e.g. bot-loop zolmok/neomacs all
-#        bot-loop <owner/repo> <ticket>...    e.g. bot-loop zolmok/neomacs 1 2 35
+# Usage: bot-loop [--runner claude|agy] [--no-follow] <owner/repo> <duration>
+#        bot-loop [--runner claude|agy] [--no-follow] <owner/repo> all
+#        bot-loop [--runner claude|agy] [--no-follow] <owner/repo> <ticket>...
 #        bot-loop stop <owner/repo>           e.g. bot-loop stop zolmok/neomacs
 #
 # `stop` asks the repo's running loop to stop once the ticket in progress is
@@ -14,7 +14,7 @@
 #
 # Each iteration runs /bot-implement-ticket, then /bot-merge-ready, then
 # /bot-post-merge when something was merged, each as a fresh headless Claude
-# session in the dedicated clone ~/src/minipc/<repo>-bot.
+# or Antigravity (agy) session in the dedicated clone ~/src/minipc/<repo>-bot.
 # The deadline is only checked between iterations: an iteration running when
 # it passes finishes, merge included. `all` runs until there is nothing left
 # to do, with ALL_MAX as a safety deadline. Both stop early when there is
@@ -63,9 +63,9 @@ VITEST_WORKERS=6
 NODE_HEAP_MB=6144
 
 usage() {
-    echo "Usage: bot-loop <owner/repo> <duration, e.g. 1h or 90m>" >&2
-    echo "       bot-loop <owner/repo> all" >&2
-    echo "       bot-loop <owner/repo> <ticket>..., e.g. 1 2 35 16" >&2
+    echo "Usage: bot-loop [--runner claude|agy] [--no-follow] <owner/repo> <duration, e.g. 1h or 90m>" >&2
+    echo "       bot-loop [--runner claude|agy] [--no-follow] <owner/repo> all" >&2
+    echo "       bot-loop [--runner claude|agy] [--no-follow] <owner/repo> <ticket>..., e.g. 1 2 35 16" >&2
     echo "       bot-loop stop <owner/repo>" >&2
     exit 1
 }
@@ -89,6 +89,37 @@ if [[ "${1:-}" == stop ]]; then
     echo "Asked the $repo loop to stop after the ticket in progress"
     exit 0
 fi
+
+runner="claude"
+follow=1
+while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+        --runner)
+            (( $# >= 2 )) || usage
+            runner=$2
+            shift 2
+            ;;
+        --runner=*)
+            runner=${1#--runner=}
+            shift
+            ;;
+        --no-follow)
+            follow=0
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            usage
+            ;;
+    esac
+done
+case "$runner" in
+    claude|agy) ;;
+    *) echo "Unknown runner: $runner (expected claude or agy)" >&2; usage ;;
+esac
 
 repo=${1:-}
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage
@@ -114,6 +145,10 @@ if [[ ! -d "$clone/.git" ]]; then
     echo "No bot clone at $clone" >&2
     exit 1
 fi
+if ! command -v "$runner" >/dev/null 2>&1; then
+    echo "Runner '$runner' not found in PATH" >&2
+    exit 1
+fi
 
 # Run in a systemd user service of its own, so the loop doesn't die with the
 # terminal or session that started it (an OOM kill of a tmux scope took one
@@ -127,18 +162,18 @@ if [[ -z "${BOT_LOOP_IN_UNIT:-}" ]]; then
         exit 1
     fi
     env_args=(--setenv=BOT_LOOP_IN_UNIT=1 --setenv=PATH="$PATH" --setenv=HOME="$HOME")
-    for name in CLAUDE_CONFIG_DIR XDG_STATE_HOME SSH_AUTH_SOCK; do
+    for name in CLAUDE_CONFIG_DIR XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME SSH_AUTH_SOCK GEMINI_API_KEY; do
         [[ -n "${!name:-}" ]] && env_args+=(--setenv="$name=${!name}")
     done
     systemd-run --user --quiet --collect --unit="$unit" \
         -p WorkingDirectory="$clone" \
         -p MemoryHigh="$MEMORY_HIGH" -p MemoryMax="$MEMORY_MAX" \
         -p MemorySwapMax="$SWAP_MAX" -p CPUWeight="$CPU_WEIGHT" \
-        "${env_args[@]}" "$0" "$@" || exit 1
-    echo "Started $unit.service; the loop log is in ${XDG_STATE_HOME:-$HOME/.local/state}/bot-loop"
+        "${env_args[@]}" "$0" --runner "$runner" -- "$@" || exit 1
+    echo "Started $unit.service (runner: $runner); the loop log is in ${XDG_STATE_HOME:-$HOME/.local/state}/bot-loop"
     echo "  status: systemctl --user status $unit"
     echo "  output: journalctl --user -fu $unit -o cat"
-    if [[ -t 1 ]]; then
+    if [[ -t 1 && "$follow" == 1 ]]; then
         exec journalctl --user -fu "$unit" -o cat
     fi
     exit 0
@@ -205,7 +240,7 @@ ticket_line() {
         echo "- PR #${t#pr} (no linked ticket)"
         return
     fi
-    issue=$(tea api --login minipc-bot "/repos/$repo/issues/$t" 2>/dev/null)
+    issue=$(gt api --user claude-bot "/repos/$repo/issues/$t" 2>/dev/null)
     title=$(jq -r '.title // "?"' <<<"$issue" 2>/dev/null)
     url=$(jq -r '.html_url // empty' <<<"$issue" 2>/dev/null)
     line="- [#$t]($url) ${title:-?}"
@@ -220,7 +255,7 @@ ticket_line() {
 open_issues() {
     local page=1 batch all='[]'
     while :; do
-        batch=$(tea api --login minipc-bot "/repos/$repo/issues?state=open&type=issues&limit=50&page=$page") || return 1
+        batch=$(gt api --user claude-bot "/repos/$repo/issues?state=open&type=issues&limit=50&page=$page") || return 1
         [[ "$(jq length <<<"$batch")" == 0 ]] && break
         all=$(jq -s add <<<"$all $batch")
         (( page++ ))
@@ -251,6 +286,7 @@ write_report() {
         echo "# bot-loop: $repo"
         echo
         echo "- Ran $(date -d "@$start_ts" '+%F %H:%M') to $(date -d "@$now" '+%H:%M') ($(fmt_dur $(( now - start_ts ))))"
+        echo "- Runner: $runner"
         echo "- Stopped: $stop_reason"
         echo "- Log: $log"
         echo "- Memory samples: $mem_log"
@@ -414,6 +450,22 @@ mem_sampler() {
                     print "biggest:"
                     for (i in line) printf "%d\t  %s\n", kb[i], line[i] | "sort -rn | head -10 | cut -f2-"
                 }'
+            # The rest of the machine, so a spike outside the unit (another
+            # session, a browser, an editor) can be traced. RSS only: ps
+            # doesn't report swap
+            echo "biggest outside the unit:"
+            ps -eo pid=,rss=,args= --sort=-rss | awk -v unit=" $(find "$cg" -name cgroup.procs -exec cat {} + | tr '\n' ' ')" -v home="$HOME" '
+                index(unit, " " $1 " ") { next }
+                {
+                    # The process cgroup names its session, scope or service
+                    f = "/proc/" $1 "/cgroup"; where = "-"
+                    if ((getline l < f) > 0) { n = split(l, p, "/"); where = substr(p[n], 1, 40) }
+                    close(f)
+                    args = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", args); gsub(home, "~", args)
+                    if (length(args) > 120) args = substr(args, 1, 120) "…"
+                    printf "  %6dM  %-40s  %s\n", $2 / 1024, where, args
+                    if (++shown == 8) exit
+                }' || true
         } >>"$mem_log" 2>/dev/null
     done
 }
@@ -426,11 +478,19 @@ run_bot() {
     echo "=== $(date '+%F %T') $1" >>"$log"
     echo "$(date +%H:%M) ${1%% *} ..."
     local out
-    # Only the MCP server the bot uses (/bot-post-merge drives the app with
-    # Playwright): the user's others (Zoho, YNAB, ical) cost ~0.5 GB a session
-    out=$(cd "$clone" && claude -p "$1" --dangerously-skip-permissions \
-        --strict-mcp-config --mcp-config '{"mcpServers":{"playwright":{"command":"npx","args":["@playwright/mcp@latest"]}}}' \
-        2>&1 | tee -a "$log")
+    case "$runner" in
+        claude)
+            # Only the MCP server the bot uses (/bot-post-merge drives the app with
+            # Playwright): the user's others (Zoho, YNAB, ical) cost ~0.5 GB a session
+            out=$(cd "$clone" && claude -p "$1" --dangerously-skip-permissions \
+                --strict-mcp-config --mcp-config '{"mcpServers":{"playwright":{"command":"npx","args":["@playwright/mcp@latest"]}}}' \
+                2>&1 | tee -a "$log")
+            ;;
+        agy)
+            out=$(cd "$clone" && agy -p "$1" --dangerously-skip-permissions \
+                2>&1 | tee -a "$log")
+            ;;
+    esac
     result=$(grep '^BOT-RESULT:' <<<"$out" | tail -n 1)
     # What the run says the user must do or know, one "#n text" per line
     actions=$(grep '^BOT-ACTION: ' <<<"$out" | sed 's/^BOT-ACTION: //')
@@ -501,12 +561,12 @@ note_impl() {
 # Label a ticket needs-human so the bot stops selecting it; $2 is the reason.
 # Exits if the label can't be added, since the bot would pick it up again.
 set_aside() {
-    if ! tea issues edit --login minipc-bot --repo "$repo" --add-labels needs-human "$1" >>"$log" 2>&1; then
+    if ! gt issue edit --user claude-bot --repo "$repo" --add-label needs-human "$1" >>"$log" 2>&1; then
         stop_reason="could not label #$1 needs-human"
         exit 1
     fi
-    tea comments add --login minipc-bot --repo "$repo" "$1" \
-        "bot-loop set this ticket aside: $2. The run log is $log on the desktop." >>"$log" 2>&1
+    gt issue comment --user claude-bot --repo "$repo" "$1" \
+        --body "bot-loop set this ticket aside: $2. The run log is $log on the desktop." >>"$log" 2>&1
     add_tickets needs_human "$1"
     reason_of[$1]=$2
 }
@@ -559,11 +619,11 @@ stop_requested() {
 }
 
 ticket_closed() {
-    [[ "$(tea api --login minipc-bot "/repos/$repo/issues/$1" | jq -r .state)" == closed ]]
+    [[ "$(gt api --user claude-bot "/repos/$repo/issues/$1" | jq -r .state)" == closed ]]
 }
 
 if (( ${#tickets[@]} )); then
-    echo "bot-loop started on $repo, tickets in order: ${tickets[*]}"
+    echo "bot-loop ($runner) started on $repo, tickets in order: ${tickets[*]}"
     echo "Log: $log"
     for ticket in "${tickets[@]}"; do
         stop_requested && exit 0
@@ -597,9 +657,9 @@ fi
 
 deadline=$(( $(date +%s) + secs ))
 if [[ "$duration" == all ]]; then
-    echo "bot-loop started on $repo, runs until the backlog is done (safety stop about $(date -d "@$deadline" +%H:%M))"
+    echo "bot-loop ($runner) started on $repo, runs until the backlog is done (safety stop about $(date -d "@$deadline" +%H:%M))"
 else
-    echo "bot-loop started on $repo, runs until about $(date -d "@$deadline" +%H:%M) (finishing the iteration in progress)"
+    echo "bot-loop ($runner) started on $repo, runs until about $(date -d "@$deadline" +%H:%M) (finishing the iteration in progress)"
 fi
 echo "Log: $log"
 while (( $(date +%s) < deadline )); do
