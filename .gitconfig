@@ -24,6 +24,8 @@
     defaultBranch = main
 [includeIf "gitdir:~/dev/rust/"]
     path = ~/.gitconfig.zolmok
+[includeIf "gitdir:~/src/github.com/zolmok/"]
+    path = ~/.gitconfig.zolmok
 [includeIf "gitdir:~/dev/sorcero-*/"]
     path = ~/.gitconfig.work
 [filter "lfs"]
